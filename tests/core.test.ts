@@ -3,10 +3,10 @@ import {persistentNodeID, type KeyValueStore} from '../src/core/identity';
 import {browserCapabilities, CoordinatorClient} from '../src/coordinator/client';
 import {decodeDataset, decodeWorkUnit, resultJSON} from '../src/coordinator/protocol';
 import {WorkerFailure, classifyError} from '../src/core/errors';
-import {LEGACY_LOMB_SCARGLE, LOMB_SCARGLE, type ComputeBackend, type Dataset, type PreparedDataset, type WorkPayload, type WorkUnit} from '../src/core/types';
-import {areContiguous, adaptBatchSize, contiguousBatches, fusedPayload} from '../src/core/batching';
+import {LEGACY_LOMB_SCARGLE, LOMB_SCARGLE, type ComputeBackend, type ComputeBatch, type Dataset, type PreparedDataset, type WorkUnit} from '../src/core/types';
+import {areContiguous, adaptBatchSize, childPayloads, contiguousBatches, fusedPayload} from '../src/core/batching';
 import {BoundedCache} from '../src/core/cache';
-import {POWER_ABSOLUTE_TOLERANCE, VALIDATOR_ID, cpuPowers, frequencyGrid, lombScarglePower, reduceBest, validateBest} from '../src/workloads/lombScargle/math';
+import {LOCAL_MAXIMUM_RELATIVE_TOLERANCE, POWER_ABSOLUTE_TOLERANCE, POWER_RELATIVE_TOLERANCE, VALIDATOR_ID, cpuPowers, float32TotalValueSquared, frequencyGrid, gpuFrequency, lombScarglePower, powerFromSums, reduceBest, validateBest, validatorFrequency} from '../src/workloads/lombScargle/math';
 import {Runtime} from '../src/worker/runtime';
 
 beforeEach(()=>{
@@ -57,8 +57,16 @@ describe('local-double validator',()=>{
   const reference=cpuPowers(dataset,payload);
   const winner=reduceBest(reference,payload);
   it('passes the correct winning bin and checks its neighbors',()=>{const validation=validateBest(dataset,payload,winner);expect(validation.validatorID).toBe(VALIDATOR_ID);expect(validation.validatedFrequencyIndices).toContain(winner.bestFrequencyIndex);expect(validation.validatedFrequencyIndices.length).toBeGreaterThan(1)});
+  it('uses the exact current Apple tolerances',()=>{expect(POWER_ABSOLUTE_TOLERANCE).toBe(5e-5);expect(POWER_RELATIVE_TOLERANCE).toBe(.01);expect(LOCAL_MAXIMUM_RELATIVE_TOLERANCE).toBe(.01)});
+  it('builds CPU frequencies by promoting Float32 inputs before Double arithmetic',()=>{const tricky={...payload,startFrequency:.1,frequencyStep:1e-7};expect(validatorFrequency(tricky,2)).toBe(Number(Math.fround(.1))+2*Number(Math.fround(1e-7)));expect(validatorFrequency(tricky,2)).not.toBe(gpuFrequency(tricky,2))});
   it('rejects corrupted winning power',()=>expect(()=>validateBest(dataset,payload,{...winner,bestPower:winner.bestPower+POWER_ABSOLUTE_TOLERANCE*100})).toThrow(/failed/));
   it('rejects a wrong winner despite its internally correct power',()=>{const trueLocal=winner.bestFrequencyIndex-payload.frequencyStartIndex;const wrongLocal=trueLocal===0?1:trueLocal-1;const wrong={bestFrequency:frequencyGrid(payload)[wrongLocal],bestFrequencyIndex:payload.frequencyStartIndex+wrongLocal,bestPower:reference[wrongLocal]};expect(()=>validateBest(dataset,payload,wrong)).toThrow(/local maximum/)});
+});
+
+describe('Metal degenerate behavior and prepared normalization',()=>{
+  it('returns zero for degenerate cosine, sine, and total-value denominators',()=>{expect(powerFromSums(1,1,0,1,1)).toBe(0);expect(powerFromSums(1,1,1,0,1)).toBe(0);expect(powerFromSums(1,1,1,1,0)).toBe(0)});
+  it('returns zero rather than NaN when all coordinates collapse the sine denominator',()=>expect(lombScarglePower({coordinates:new Float32Array([0,0,0]),values:new Float32Array([1,2,3])},1)).toBe(0));
+  it('rejects invalid prepared Float32 normalization',()=>{expect(()=>float32TotalValueSquared(new Float32Array([0,0,0]))).toThrow(/total value squared/);expect(()=>float32TotalValueSquared(new Float32Array([Number.POSITIVE_INFINITY]))).toThrow(/total value squared/)});
 });
 
 const nextStart=Math.fround(Math.fround(.1)+Math.fround(2)*Math.fround(.01));
@@ -67,16 +75,21 @@ const unit=(id:string,index:number,start:number,datasetID='d'):WorkUnit=>({...de
 describe('fused batching and prepared cache',()=>{
   it('requires frequencyStartIndex and Float32 frequency continuity',()=>{const first=unit('a',2,.1),next=unit('b',4,nextStart);expect(areContiguous(first,next)).toBe(true);expect(areContiguous(first,{...next,payload:{...next.payload,frequencyStartIndex:5}})).toBe(false)});
   it('fuses compatible ranges into one payload but leaves noncontiguous work separate',()=>{const contiguous=[unit('a',2,.1),unit('b',4,nextStart)];expect(contiguousBatches(contiguous).map(batch=>batch.length)).toEqual([2]);expect(fusedPayload(contiguous).frequencyCount).toBe(4);expect(contiguousBatches([contiguous[0],unit('c',5,nextStart)]).map(batch=>batch.length)).toEqual([1,1])});
+  it('preserves child-local Float32 grids when flattened arithmetic would differ',()=>{const step=1e-7,first=unit('a',0,.1);first.payload={...first.payload,frequencyStep:step,frequencyCount:1};const childStart=gpuFrequency(first.payload,1),second=unit('b',1,childStart);second.payload={...second.payload,frequencyStep:step,frequencyCount:2};const children=childPayloads([first,second]);const nativeChild=gpuFrequency(children[1],1),incorrectFlattened=gpuFrequency({...children[0],frequencyCount:3},2);expect(nativeChild).not.toBe(incorrectFlattened);expect(children[1].startFrequency).toBe(childStart)});
   it('destroys replaced, evicted, and cleared GPU resources',()=>{const cache=new BoundedCache<{destroy():void}>(2),a={destroy:vi.fn()},b={destroy:vi.fn()},c={destroy:vi.fn()};cache.set('a',a);cache.set('b',b);cache.get('a');cache.set('c',c);expect(b.destroy).toHaveBeenCalledOnce();cache.clear();expect(a.destroy).toHaveBeenCalledOnce();expect(c.destroy).toHaveBeenCalledOnce()});
   it('reuses one prepared upload and performs one dispatch for a contiguous batch',async()=>{
     const units=[unit('a',2,.1),unit('b',4,nextStart)];
     const prepared:PreparedDataset={dataset,destroy:vi.fn()};
     const client={register:vi.fn(),claim:vi.fn().mockResolvedValueOnce(units).mockResolvedValue([]),dataset:vi.fn().mockResolvedValue(dataset),submit:vi.fn().mockResolvedValue({accepted:true,message:'accepted'})} as unknown as CoordinatorClient;
-    const backend:ComputeBackend={name:'WebGPU',prepare:vi.fn().mockResolvedValue(prepared),compute:vi.fn().mockImplementation(async(_prepared:PreparedDataset,payload:WorkPayload)=>({powers:Float32Array.from(cpuPowers(dataset,payload)),durationSeconds:.1})),destroy:vi.fn()};
+    const backend:ComputeBackend={name:'WebGPU',prepare:vi.fn().mockResolvedValue(prepared),compute:vi.fn().mockImplementation(async(_prepared:PreparedDataset,batch:ComputeBatch)=>({powers:Float32Array.from(batch.children.flatMap(child=>[...cpuPowers(dataset,child)])),durationSeconds:.1})),destroy:vi.fn()};
     let runtime!:Runtime;
     runtime=new Runtime(client,'n',backend,snapshot=>{if(snapshot.completed===2)runtime.stop()});
     await runtime.start();
-    expect(client.dataset).toHaveBeenCalledOnce();expect(backend.prepare).toHaveBeenCalledOnce();expect(backend.compute).toHaveBeenCalledOnce();expect(vi.mocked(backend.compute).mock.calls[0][1].frequencyCount).toBe(4);
+    expect(client.dataset).toHaveBeenCalledOnce();expect(backend.prepare).toHaveBeenCalledOnce();expect(backend.compute).toHaveBeenCalledOnce();expect(vi.mocked(backend.compute).mock.calls[0][1].children).toHaveLength(2);
+    const submitted=vi.mocked(client.submit).mock.calls.map(call=>call[0]);
+    expect(submitted[0].duration).toBeGreaterThan(0);expect(submitted[0].duration).toBeCloseTo(submitted[1].duration,5);
+    expect(Number(submitted[0].payload.webgpuDurationSeconds)+Number(submitted[1].payload.webgpuDurationSeconds)).toBeCloseTo(.1,10);
+    expect(submitted[0].payload.webgpuFusedDispatchDurationSeconds).toBe(.1);expect(submitted[1].payload.webgpuFusedDispatchDurationSeconds).toBe(.1);
   });
   it('adapts batch size conservatively',()=>{expect(adaptBatchSize(2,.1)).toBe(3);expect(adaptBatchSize(4,1)).toBe(2);expect(adaptBatchSize(3,.4)).toBe(3)});
 });

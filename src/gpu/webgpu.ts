@@ -1,10 +1,12 @@
 import shader from './shader.wgsl?raw';
-import type {ComputeBackend, Dataset, GpuResult, PreparedDataset, WorkPayload} from '../core/types';
+import type {ComputeBackend, ComputeBatch, Dataset, GpuResult, PreparedDataset} from '../core/types';
 import {WorkerFailure} from '../core/errors';
+import {float32TotalValueSquared} from '../workloads/lombScargle/math';
 
 interface WebGpuPreparedDataset extends PreparedDataset {
   coordinatesBuffer:GPUBuffer;
   valuesBuffer:GPUBuffer;
+  totalValueSquared:number;
 }
 
 export class WebGpuBackend implements ComputeBackend {
@@ -29,37 +31,45 @@ export class WebGpuBackend implements ComputeBackend {
   }
 
   async prepare(dataset:Dataset):Promise<WebGpuPreparedDataset> {
+    const totalValueSquared=float32TotalValueSquared(dataset.values);
     const coordinatesBuffer = this.upload(dataset.coordinates, GPUBufferUsage.STORAGE);
     const valuesBuffer = this.upload(dataset.values, GPUBufferUsage.STORAGE);
     return {
       dataset,
       coordinatesBuffer,
       valuesBuffer,
+      totalValueSquared,
       destroy:() => { coordinatesBuffer.destroy(); valuesBuffer.destroy(); },
     };
   }
 
-  async compute(prepared:PreparedDataset, payload:WorkPayload, signal:AbortSignal):Promise<GpuResult> {
+  async compute(prepared:PreparedDataset, batch:ComputeBatch, signal:AbortSignal):Promise<GpuResult> {
     if (signal.aborted) throw new DOMException('Stopped', 'AbortError');
     const dataset = prepared as WebGpuPreparedDataset;
-    const outputSize = payload.frequencyCount * Float32Array.BYTES_PER_ELEMENT;
+    if(!batch.children.length)throw new WorkerFailure('invalid-input','Compute batch is empty');
+    const frequencyCount=batch.children.reduce((sum,child)=>sum+child.frequencyCount,0);
+    const outputSize = frequencyCount * Float32Array.BYTES_PER_ELEMENT;
     const output = this.device.createBuffer({size:outputSize, usage:GPUBufferUsage.STORAGE|GPUBufferUsage.COPY_SRC});
     const readback = this.device.createBuffer({size:outputSize, usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
-    const parameters = new ArrayBuffer(16), view = new DataView(parameters);
+    const parameters = new ArrayBuffer(32), view = new DataView(parameters);
     view.setUint32(0, dataset.dataset.coordinates.length, true);
-    view.setUint32(4, payload.frequencyCount, true);
-    view.setFloat32(8, payload.startFrequency, true);
-    view.setFloat32(12, payload.frequencyStep, true);
+    view.setUint32(4, frequencyCount, true);
+    view.setUint32(8, batch.children.length, true);
+    view.setFloat32(16, dataset.totalValueSquared, true);
     const parameterBuffer = this.upload(new Uint8Array(parameters), GPUBufferUsage.UNIFORM);
+    const childStarts=this.upload(Float32Array.from(batch.children,child=>child.startFrequency),GPUBufferUsage.STORAGE);
+    const childSteps=this.upload(Float32Array.from(batch.children,child=>child.frequencyStep),GPUBufferUsage.STORAGE);
+    let end=0;
+    const childEndOffsets=this.upload(Uint32Array.from(batch.children,child=>(end+=child.frequencyCount)),GPUBufferUsage.STORAGE);
     const bindGroup = this.device.createBindGroup({
       layout:this.pipeline.getBindGroupLayout(0),
-      entries:[dataset.coordinatesBuffer,dataset.valuesBuffer,output,parameterBuffer]
+      entries:[dataset.coordinatesBuffer,dataset.valuesBuffer,output,parameterBuffer,childStarts,childSteps,childEndOffsets]
         .map((buffer,binding)=>({binding,resource:{buffer}})),
     });
     const encoder = this.device.createCommandEncoder(), pass = encoder.beginComputePass();
     pass.setPipeline(this.pipeline);
     pass.setBindGroup(0, bindGroup);
-    pass.dispatchWorkgroups(Math.ceil(payload.frequencyCount/64));
+    pass.dispatchWorkgroups(Math.ceil(frequencyCount/64));
     pass.end();
     encoder.copyBufferToBuffer(output, 0, readback, 0, outputSize);
     const start = performance.now();
@@ -68,7 +78,7 @@ export class WebGpuBackend implements ComputeBackend {
     const powers = new Float32Array(readback.getMappedRange().slice(0));
     const durationSeconds = (performance.now()-start)/1000;
     readback.unmap();
-    output.destroy(); readback.destroy(); parameterBuffer.destroy();
+    output.destroy();readback.destroy();parameterBuffer.destroy();childStarts.destroy();childSteps.destroy();childEndOffsets.destroy();
     if (signal.aborted) throw new DOMException('Stopped', 'AbortError');
     return {powers,durationSeconds};
   }

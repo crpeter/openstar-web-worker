@@ -31,4 +31,8 @@ export function fusedPayload(batch:WorkUnit[]):WorkPayload {
   }
   return {...batch[0].payload, frequencyCount:batch.reduce((sum, unit) => sum + unit.payload.frequencyCount, 0)};
 }
+export function childPayloads(batch:WorkUnit[]):WorkPayload[] {
+  fusedPayload(batch);
+  return batch.map(unit=>({...unit.payload}));
+}
 export function adaptBatchSize(current:number,durationSeconds:number,max=8){return durationSeconds>.75?Math.max(1,Math.floor(current/2)):durationSeconds<.2?Math.min(max,current+1):current}

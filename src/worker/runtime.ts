@@ -1,6 +1,6 @@
 import {CoordinatorClient, browserCapabilities} from '../coordinator/client';
 import {BoundedCache} from '../core/cache';
-import {adaptBatchSize, contiguousBatches, fusedPayload} from '../core/batching';
+import {adaptBatchSize, childPayloads, contiguousBatches, fusedPayload} from '../core/batching';
 import {classifyError} from '../core/errors';
 import type {ComputeBackend, LifecycleState, PreparedDataset, WorkResult, WorkUnit} from '../core/types';
 import {reduceBest, validateBest} from '../workloads/lombScargle/math';
@@ -66,6 +66,7 @@ export class Runtime {
   }
 
   private async executeBatch(batch:WorkUnit[],signal:AbortSignal):Promise<void> {
+    const groupStarted=performance.now();
     const first=batch[0], key=`${first.projectID}:${first.datasetID}`;
     this.set({currentWorkload:first.workloadID});
     let prepared:PreparedDataset|undefined;
@@ -80,12 +81,37 @@ export class Runtime {
       if(signal.aborted)return;
       const payload=fusedPayload(batch);
       this.set({state:'COMPUTING'});
-      const gpu=await this.backend.compute(prepared,payload,signal);
+      const gpu=await this.backend.compute(prepared,{children:childPayloads(batch)},signal);
       let offset=0;
+      const completed:Array<{unit:WorkUnit;result:WorkResult}>=[];
       for(const unit of batch) {
         const powers=gpu.powers.subarray(offset,offset+unit.payload.frequencyCount);
         offset+=unit.payload.frequencyCount;
-        await this.reduceValidateSubmit(unit,prepared,powers,gpu.durationSeconds,signal);
+        try {
+          this.set({state:'VALIDATING'});
+          const best=reduceBest(powers,unit.payload);
+          const validation=validateBest(prepared.dataset,unit.payload,best);
+          const evaluations=prepared.dataset.coordinates.length*unit.payload.frequencyCount;
+          completed.push({unit,result:{
+            workUnitID:unit.id,nodeID:this.nodeID,status:'completed',duration:0,
+            payload:{...best,bestPeriodDays:1/best.bestFrequency,validatorID:validation.validatorID,validation,
+              webgpuDurationSeconds:0,webgpuFusedDispatchDurationSeconds:gpu.durationSeconds,
+              frequenciesEvaluated:unit.payload.frequencyCount,sampleCount:prepared.dataset.coordinates.length,
+              sampleFrequencyEvaluations:evaluations},
+          }});
+        } catch(error) { await this.submitFailure(unit,error,signal); }
+      }
+      const groupDuration=(performance.now()-groupStarted)/1000;
+      for(const {unit,result} of completed) {
+        const share=unit.payload.frequencyCount/payload.frequencyCount;
+        result.duration=groupDuration*share;
+        result.payload.webgpuDurationSeconds=gpu.durationSeconds*share;
+        if(signal.aborted)break;
+        try {
+          this.set({state:'SUBMITTING'});
+          const receipt=await this.client.submit(result);
+          if(receipt.accepted)this.set({completed:this.snapshot.completed+1,coordinatorState:receipt.message});
+        } catch(error) { this.set({failed:this.snapshot.failed+1,coordinatorState:error instanceof Error?error.message:'Result rejected'}); }
       }
       const evaluations=prepared.dataset.coordinates.length*payload.frequencyCount;
       const throughput=gpu.durationSeconds?evaluations/gpu.durationSeconds:0;
@@ -97,39 +123,6 @@ export class Runtime {
     } catch(error) {
       if(signal.aborted)return;
       for(const unit of batch) await this.submitFailure(unit,error,signal);
-    }
-  }
-
-  private async reduceValidateSubmit(unit:WorkUnit,prepared:PreparedDataset,powers:Float32Array,batchGpuSeconds:number,signal:AbortSignal):Promise<void> {
-    const started=performance.now();
-    let result:WorkResult;
-    try {
-      this.set({state:'VALIDATING'});
-      const best=reduceBest(powers,unit.payload);
-      const validation=validateBest(prepared.dataset,unit.payload,best);
-      const evaluations=prepared.dataset.coordinates.length*unit.payload.frequencyCount;
-      result={
-        workUnitID:unit.id,nodeID:this.nodeID,status:'completed',duration:(performance.now()-started)/1000,
-        payload:{
-          ...best,bestPeriodDays:1/best.bestFrequency,
-          validatorID:validation.validatorID,validation,
-          webgpuBatchDuration:batchGpuSeconds,
-          frequenciesEvaluated:unit.payload.frequencyCount,
-          sampleCount:prepared.dataset.coordinates.length,
-          sampleFrequencyEvaluations:evaluations,
-        },
-      };
-    } catch(error) {
-      if(!signal.aborted)await this.submitFailure(unit,error,signal);
-      return;
-    }
-    if(signal.aborted)return;
-    try {
-      this.set({state:'SUBMITTING'});
-      const receipt=await this.client.submit(result);
-      if(receipt.accepted)this.set({completed:this.snapshot.completed+1,coordinatorState:receipt.message});
-    } catch(error) {
-      this.set({failed:this.snapshot.failed+1,coordinatorState:error instanceof Error?error.message:'Result rejected'});
     }
   }
 

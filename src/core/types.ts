@@ -8,9 +8,10 @@ export interface Dataset {coordinates:Float32Array;values:Float32Array}
 export interface WorkResult {workUnitID:string;nodeID:string;status:'completed'|'failed';duration:number;payload:Record<string,unknown>;errorMessage?:string;failureKind?:FailureKind}
 export interface GpuResult {powers:Float32Array;durationSeconds:number}
 export interface PreparedDataset {dataset:Dataset; destroy():void}
+export interface ComputeBatch {children:WorkPayload[]}
 export interface ComputeBackend {
   name:string;
   prepare(dataset:Dataset):Promise<PreparedDataset>;
-  compute(dataset:PreparedDataset,payload:WorkPayload,signal:AbortSignal):Promise<GpuResult>;
+  compute(dataset:PreparedDataset,batch:ComputeBatch,signal:AbortSignal):Promise<GpuResult>;
   destroy():void;
 }
