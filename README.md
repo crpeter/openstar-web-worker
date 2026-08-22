@@ -35,7 +35,7 @@ Start a local `openstarserver` coordinator on port 8080, open the Vite localhost
 - `src/coordinator` is the existing generic HTTP contract (`register`, batch `claim`, opaque dataset retrieval, generic result submission, and status).
 - `src/workloads/lombScargle` owns dataset/payload interpretation, Float32 frequency construction, reduction, and independent CPU validation.
 - `src/gpu` is a narrow WebGPU backend and WGSL compute kernel. Prepared coordinate/value GPU buffers are retained in a bounded LRU and adjacent frequency ranges are fused into one conservative dispatch while retaining independent work-unit results.
-- `src/worker` is the Dedicated Worker lifecycle and bounded-backoff orchestration.
+- `src/worker` is the Dedicated Worker lifecycle and bounded-backoff orchestration. Its browser-safe adaptive controller hard-shrinks dispatch batches above 75 ms, requires sustained sub-35 ms execution to grow, and never requests more than the coordinator's 128-unit claim cap.
 - `src/core` provides generic types, LRU dataset caching, identity, failures, and contiguous batching.
 - `src/main.ts` is the small consent/status UI.
 

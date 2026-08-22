@@ -1,6 +1,6 @@
 import {CoordinatorClient, browserCapabilities} from '../coordinator/client';
 import {BoundedCache} from '../core/cache';
-import {adaptBatchSize, childPayloads, contiguousBatches, fusedPayload} from '../core/batching';
+import {AdaptiveBatchController, childPayloads, contiguousBatches, fusedPayload} from '../core/batching';
 import {classifyError} from '../core/errors';
 import type {ComputeBackend, LifecycleState, PreparedDataset, WorkResult, WorkUnit} from '../core/types';
 import {reduceBest, validateBest} from '../workloads/lombScargle/math';
@@ -13,6 +13,7 @@ export interface Snapshot {
 export class Runtime {
   private abort?:AbortController;
   private readonly cache=new BoundedCache<PreparedDataset>(3);
+  private readonly batchController=new AdaptiveBatchController(1,128);
   private snapshot:Snapshot={state:'IDLE',completed:0,failed:0,batchSize:1,throughput:0,computeSeconds:0,currentWorkload:'None',coordinatorState:'Unknown'};
 
   constructor(
@@ -83,7 +84,7 @@ export class Runtime {
       this.set({state:'COMPUTING'});
       const gpu=await this.backend.compute(prepared,{children:childPayloads(batch)},signal);
       let offset=0;
-      const completed:Array<{unit:WorkUnit;result:WorkResult}>=[];
+      const outcomes:Array<{unit:WorkUnit;result:WorkResult}>=[];
       for(const unit of batch) {
         const powers=gpu.powers.subarray(offset,offset+unit.payload.frequencyCount);
         offset+=unit.payload.frequencyCount;
@@ -92,46 +93,57 @@ export class Runtime {
           const best=reduceBest(powers,unit.payload);
           const validation=validateBest(prepared.dataset,unit.payload,best);
           const evaluations=prepared.dataset.coordinates.length*unit.payload.frequencyCount;
-          completed.push({unit,result:{
+          outcomes.push({unit,result:{
             workUnitID:unit.id,nodeID:this.nodeID,status:'completed',duration:0,
             payload:{...best,bestPeriodDays:1/best.bestFrequency,validatorID:validation.validatorID,validation,
               webgpuDurationSeconds:0,webgpuFusedDispatchDurationSeconds:gpu.durationSeconds,
               frequenciesEvaluated:unit.payload.frequencyCount,sampleCount:prepared.dataset.coordinates.length,
               sampleFrequencyEvaluations:evaluations},
           }});
-        } catch(error) { await this.submitFailure(unit,error,signal); }
+        } catch(error) {
+          outcomes.push({unit,result:this.failureResult(unit,error,0)});
+          this.set({failed:this.snapshot.failed+1});
+        }
       }
       const groupDuration=(performance.now()-groupStarted)/1000;
-      for(const {unit,result} of completed) {
+      for(const {unit,result} of outcomes) {
         const share=unit.payload.frequencyCount/payload.frequencyCount;
         result.duration=groupDuration*share;
-        result.payload.webgpuDurationSeconds=gpu.durationSeconds*share;
+        if(result.status==='completed')result.payload.webgpuDurationSeconds=gpu.durationSeconds*share;
+      }
+      for(const {result} of outcomes) {
         if(signal.aborted)break;
         try {
           this.set({state:'SUBMITTING'});
           const receipt=await this.client.submit(result);
-          if(receipt.accepted)this.set({completed:this.snapshot.completed+1,coordinatorState:receipt.message});
-        } catch(error) { this.set({failed:this.snapshot.failed+1,coordinatorState:error instanceof Error?error.message:'Result rejected'}); }
+          if(receipt.accepted&&result.status==='completed')this.set({completed:this.snapshot.completed+1,coordinatorState:receipt.message});
+        } catch(error) {
+          if(result.status==='completed')this.set({failed:this.snapshot.failed+1});
+          this.set({coordinatorState:error instanceof Error?error.message:'Result rejected'});
+        }
       }
       const evaluations=prepared.dataset.coordinates.length*payload.frequencyCount;
       const throughput=gpu.durationSeconds?evaluations/gpu.durationSeconds:0;
       this.set({
         computeSeconds:this.snapshot.computeSeconds+gpu.durationSeconds,
         throughput,
-        batchSize:adaptBatchSize(this.snapshot.batchSize,gpu.durationSeconds),
+        batchSize:this.batchController.observe(gpu.durationSeconds),
       });
     } catch(error) {
       if(signal.aborted)return;
-      for(const unit of batch) await this.submitFailure(unit,error,signal);
+      const elapsed=(performance.now()-groupStarted)/1000;
+      const frequencies=batch.reduce((sum,unit)=>sum+unit.payload.frequencyCount,0);
+      for(const unit of batch) {
+        this.set({failed:this.snapshot.failed+1});
+        const result=this.failureResult(unit,error,elapsed*unit.payload.frequencyCount/frequencies);
+        if(signal.aborted)break;
+        try{this.set({state:'SUBMITTING'});await this.client.submit(result)}catch{/* coordinator expiry recovers an unreported claim */}
+      }
     }
   }
 
-  private async submitFailure(unit:WorkUnit,error:unknown,signal:AbortSignal):Promise<void> {
-    this.set({failed:this.snapshot.failed+1});
-    const result:WorkResult={workUnitID:unit.id,nodeID:this.nodeID,status:'failed',duration:0,payload:{},errorMessage:error instanceof Error?error.message:String(error),failureKind:classifyError(error)};
-    if(signal.aborted)return;
-    try { this.set({state:'SUBMITTING'}); await this.client.submit(result); }
-    catch { /* coordinator expiry recovers an unreported claim */ }
+  private failureResult(unit:WorkUnit,error:unknown,duration:number):WorkResult {
+    return {workUnitID:unit.id,nodeID:this.nodeID,status:'failed',duration,payload:{},errorMessage:error instanceof Error?error.message:String(error),failureKind:classifyError(error)};
   }
 
   private set(patch:Partial<Snapshot>):void { this.snapshot={...this.snapshot,...patch}; this.update(this.snapshot); }

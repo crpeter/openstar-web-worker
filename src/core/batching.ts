@@ -35,4 +35,39 @@ export function childPayloads(batch:WorkUnit[]):WorkPayload[] {
   fusedPayload(batch);
   return batch.map(unit=>({...unit.payload}));
 }
-export function adaptBatchSize(current:number,durationSeconds:number,max=8){return durationSeconds>.75?Math.max(1,Math.floor(current/2)):durationSeconds<.2?Math.min(max,current+1):current}
+export class AdaptiveBatchController {
+  private smoothedSeconds:number|undefined;
+  private softOverruns=0;
+  private fastSamples=0;
+  private cooldown=0;
+
+  constructor(public size=1,private readonly maximum=128) {}
+
+  observe(durationSeconds:number):number {
+    this.smoothedSeconds=this.smoothedSeconds===undefined?durationSeconds:this.smoothedSeconds*.75+durationSeconds*.25;
+    if(durationSeconds>.075) {
+      this.size=Math.max(1,Math.floor(this.size/2));
+      this.softOverruns=0;this.fastSamples=0;this.cooldown=4;
+      return this.size;
+    }
+    if(durationSeconds>.06) {
+      this.softOverruns++;
+      this.fastSamples=0;
+      if(this.softOverruns>=2){this.size=Math.max(1,Math.floor(this.size/2));this.softOverruns=0;this.cooldown=3;}
+      return this.size;
+    }
+    this.softOverruns=0;
+    if(this.cooldown>0){this.cooldown--;this.fastSamples=0;return this.size;}
+    if(this.smoothedSeconds<.035) {
+      this.fastSamples++;
+      if(this.fastSamples>=3){this.size=Math.min(this.maximum,this.size+1);this.fastSamples=0;}
+    } else this.fastSamples=0;
+    return this.size;
+  }
+
+  get smoothedDurationSeconds():number|undefined{return this.smoothedSeconds;}
+}
+
+export function adaptBatchSize(current:number,durationSeconds:number,max=128):number {
+  return new AdaptiveBatchController(current,max).observe(durationSeconds);
+}

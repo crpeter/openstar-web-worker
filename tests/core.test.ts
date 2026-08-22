@@ -3,8 +3,8 @@ import {persistentNodeID, type KeyValueStore} from '../src/core/identity';
 import {browserCapabilities, CoordinatorClient} from '../src/coordinator/client';
 import {decodeDataset, decodeWorkUnit, resultJSON} from '../src/coordinator/protocol';
 import {WorkerFailure, classifyError} from '../src/core/errors';
-import {LEGACY_LOMB_SCARGLE, LOMB_SCARGLE, type ComputeBackend, type ComputeBatch, type Dataset, type PreparedDataset, type WorkUnit} from '../src/core/types';
-import {areContiguous, adaptBatchSize, childPayloads, contiguousBatches, fusedPayload} from '../src/core/batching';
+import {LEGACY_LOMB_SCARGLE, LOMB_SCARGLE, type ComputeBackend, type ComputeBatch, type Dataset, type PreparedDataset, type WorkResult, type WorkUnit} from '../src/core/types';
+import {AdaptiveBatchController, areContiguous, childPayloads, contiguousBatches, fusedPayload} from '../src/core/batching';
 import {BoundedCache} from '../src/core/cache';
 import {LOCAL_MAXIMUM_RELATIVE_TOLERANCE, POWER_ABSOLUTE_TOLERANCE, POWER_RELATIVE_TOLERANCE, VALIDATOR_ID, cpuPowers, float32TotalValueSquared, frequencyGrid, gpuFrequency, lombScarglePower, powerFromSums, reduceBest, validateBest, validatorFrequency} from '../src/workloads/lombScargle/math';
 import {Runtime} from '../src/worker/runtime';
@@ -91,7 +91,15 @@ describe('fused batching and prepared cache',()=>{
     expect(Number(submitted[0].payload.webgpuDurationSeconds)+Number(submitted[1].payload.webgpuDurationSeconds)).toBeCloseTo(.1,10);
     expect(submitted[0].payload.webgpuFusedDispatchDurationSeconds).toBe(.1);expect(submitted[1].payload.webgpuFusedDispatchDurationSeconds).toBe(.1);
   });
-  it('adapts batch size conservatively',()=>{expect(adaptBatchSize(2,.1)).toBe(3);expect(adaptBatchSize(4,1)).toBe(2);expect(adaptBatchSize(3,.4)).toBe(3)});
+});
+
+describe('browser-safe adaptive batch controller',()=>{
+  it('hard-shrinks immediately above 75 ms',()=>expect(new AdaptiveBatchController(8).observe(.076)).toBe(4));
+  it('shrinks after repeated soft overruns above 60 ms',()=>{const controller=new AdaptiveBatchController(8);expect(controller.observe(.065)).toBe(8);expect(controller.observe(.065)).toBe(4)});
+  it('holds during cooldown after an overrun',()=>{const controller=new AdaptiveBatchController(8);controller.observe(.08);for(let sample=0;sample<4;sample++)expect(controller.observe(.01)).toBe(4)});
+  it('is stable in the middle duration range',()=>{const controller=new AdaptiveBatchController(4);for(let sample=0;sample<20;sample++)expect(controller.observe(.045)).toBe(4)});
+  it('grows only after sustained fast execution',()=>{const controller=new AdaptiveBatchController(2);expect(controller.observe(.01)).toBe(2);expect(controller.observe(.01)).toBe(2);expect(controller.observe(.01)).toBe(3)});
+  it('never exceeds the coordinator claim cap',()=>{const controller=new AdaptiveBatchController(128,128);for(let sample=0;sample<10;sample++)controller.observe(.001);expect(controller.size).toBe(128)});
 });
 
 describe('coordinator receipts and lifecycle',()=>{
@@ -104,6 +112,17 @@ describe('coordinator receipts and lifecycle',()=>{
     const client={register:vi.fn(),claim:vi.fn().mockResolvedValueOnce([one]).mockResolvedValue([]),dataset:vi.fn().mockResolvedValue(dataset),submit:vi.fn().mockRejectedValue(new WorkerFailure('workload-validation','rejected'))} as unknown as CoordinatorClient;
     const backend:ComputeBackend={name:'WebGPU',prepare:vi.fn().mockResolvedValue(prepared),compute:vi.fn().mockResolvedValue({powers:new Float32Array([1]),durationSeconds:.1}),destroy:vi.fn()};
     let runtime!:Runtime;runtime=new Runtime(client,'n',backend,snapshot=>{if(snapshot.failed===1)runtime.stop()});await runtime.start();expect(runtime.current.completed).toBe(0);
+  });
+  it('excludes delayed failed-result submission from a successful sibling duration',async()=>{
+    let clock=0;vi.spyOn(performance,'now').mockImplementation(()=>clock);
+    const units=[unit('bad',2,.1),unit('good',4,nextStart)],prepared:PreparedDataset={dataset,destroy:vi.fn()};
+    const submitted:WorkResult[]=[];
+    const client={register:vi.fn(),claim:vi.fn().mockResolvedValueOnce(units).mockResolvedValue([]),dataset:vi.fn().mockResolvedValue(dataset),submit:vi.fn().mockImplementation(async(result:WorkResult)=>{submitted.push(result);if(result.status==='failed')clock+=100_000;return{accepted:true,message:'accepted'}})} as unknown as CoordinatorClient;
+    const goodPowers=cpuPowers(dataset,units[1].payload);
+    const backend:ComputeBackend={name:'WebGPU',prepare:vi.fn().mockResolvedValue(prepared),compute:vi.fn().mockImplementation(async()=>{clock=40;return{powers:new Float32Array([999,0,...goodPowers]),durationSeconds:.02}}),destroy:vi.fn()};
+    let runtime!:Runtime;runtime=new Runtime(client,'n',backend,snapshot=>{if(snapshot.completed===1)runtime.stop()});await runtime.start();
+    const success=submitted.find(result=>result.status==='completed')!;
+    expect(success.duration).toBeCloseTo(.02,10);
   });
   it('stop cancels no-work backoff and releases the backend',async()=>{const client={register:vi.fn(),claim:vi.fn().mockResolvedValue([])} as unknown as CoordinatorClient;const backend:ComputeBackend={name:'fake',prepare:vi.fn(),compute:vi.fn(),destroy:vi.fn()};const runtime=new Runtime(client,'n',backend);const running=runtime.start();await vi.waitFor(()=>expect(client.claim).toHaveBeenCalled());runtime.stop();await running;expect(runtime.current.state).toBe('STOPPED');expect(backend.destroy).toHaveBeenCalledOnce()});
   it('device loss cancels work and enters ERROR',()=>{const backend:ComputeBackend={name:'fake',prepare:vi.fn(),compute:vi.fn(),destroy:vi.fn()};const runtime=new Runtime({} as CoordinatorClient,'n',backend);runtime.deviceLost();expect(runtime.current.state).toBe('ERROR')});
