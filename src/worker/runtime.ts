@@ -26,6 +26,7 @@ export class Runtime {
   get current():Snapshot { return this.snapshot; }
 
   stop():void {
+    if(this.snapshot.state==='STOPPED')return;
     this.abort?.abort();
     this.cache.clear();
     this.backend.destroy();
@@ -62,7 +63,7 @@ export class Runtime {
       if(!signal.aborted)this.set({state:'ERROR',coordinatorState:error instanceof Error?error.message:'Unknown error'});
     } finally {
       this.abort=undefined;
-      if(signal.aborted && this.snapshot.state!=='ERROR')this.set({state:'STOPPED'});
+      if(signal.aborted && this.snapshot.state!=='ERROR' && this.snapshot.state!=='STOPPED')this.set({state:'STOPPED'});
     }
   }
 
