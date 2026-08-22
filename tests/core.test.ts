@@ -59,7 +59,7 @@ describe('local-double validator',()=>{
   it('passes the correct winning bin, checks neighbors, and uses the server validation timing contract',()=>{const validation=validateBest(dataset,payload,winner);expect(validation.validatorID).toBe(VALIDATOR_ID);expect(validation.validatedFrequencyIndices).toContain(winner.bestFrequencyIndex);expect(validation.validatedFrequencyIndices.length).toBeGreaterThan(1);expect(validation.durationSeconds).toBeGreaterThanOrEqual(0);expect(Number.isFinite(validation.durationSeconds)).toBe(true)});
   it('uses the exact current Apple tolerances',()=>{expect(POWER_ABSOLUTE_TOLERANCE).toBe(5e-5);expect(POWER_RELATIVE_TOLERANCE).toBe(.01);expect(LOCAL_MAXIMUM_RELATIVE_TOLERANCE).toBe(.01)});
   it('builds CPU frequencies by promoting Float32 inputs before Double arithmetic',()=>{const tricky={...payload,startFrequency:.1,frequencyStep:1e-7};expect(validatorFrequency(tricky,2)).toBe(Number(Math.fround(.1))+2*Number(Math.fround(1e-7)));expect(validatorFrequency(tricky,2)).not.toBe(gpuFrequency(tricky,2))});
-  it('rejects corrupted winning power',()=>expect(()=>validateBest(dataset,payload,{...winner,bestPower:winner.bestPower+POWER_ABSOLUTE_TOLERANCE*100})).toThrow(/failed/));
+  it('accepts power inside tolerance and rejects corruption beyond tolerance',()=>{const localIndex=winner.bestFrequencyIndex-payload.frequencyStartIndex;const expected=reference[localIndex];const allowed=Math.max(POWER_ABSOLUTE_TOLERANCE,Math.abs(expected)*POWER_RELATIVE_TOLERANCE);expect(()=>validateBest(dataset,payload,{...winner,bestPower:expected+allowed*.5})).not.toThrow();expect(()=>validateBest(dataset,payload,{...winner,bestPower:expected+allowed*2})).toThrow(/failed/)});
   it('rejects a wrong winner despite its internally correct power',()=>{const trueLocal=winner.bestFrequencyIndex-payload.frequencyStartIndex;const wrongLocal=trueLocal===0?1:trueLocal-1;const wrong={bestFrequency:frequencyGrid(payload)[wrongLocal],bestFrequencyIndex:payload.frequencyStartIndex+wrongLocal,bestPower:reference[wrongLocal]};expect(()=>validateBest(dataset,payload,wrong)).toThrow(/local maximum/)});
 });
 
@@ -82,8 +82,7 @@ describe('fused batching and prepared cache',()=>{
     const prepared:PreparedDataset={dataset,destroy:vi.fn()};
     const client={register:vi.fn(),claim:vi.fn().mockResolvedValueOnce(units).mockResolvedValue([]),dataset:vi.fn().mockResolvedValue(dataset),submit:vi.fn().mockResolvedValue({accepted:true,message:'accepted'})} as unknown as CoordinatorClient;
     const backend:ComputeBackend={name:'WebGPU',prepare:vi.fn().mockResolvedValue(prepared),compute:vi.fn().mockImplementation(async(_prepared:PreparedDataset,batch:ComputeBatch)=>({powers:Float32Array.from(batch.children.flatMap(child=>[...cpuPowers(dataset,child)])),durationSeconds:.1})),destroy:vi.fn()};
-    let runtime!:Runtime;
-    runtime=new Runtime(client,'n',backend,snapshot=>{if(snapshot.completed===2)runtime.stop()});
+    const runtime=new Runtime(client,'n',backend,snapshot=>{if(snapshot.completed===2)runtime.stop()});
     await runtime.start();
     expect(client.dataset).toHaveBeenCalledOnce();expect(backend.prepare).toHaveBeenCalledOnce();expect(backend.compute).toHaveBeenCalledOnce();expect(vi.mocked(backend.compute).mock.calls[0][1].children).toHaveLength(2);
     const submitted=vi.mocked(client.submit).mock.calls.map(call=>call[0]);
@@ -112,7 +111,7 @@ describe('coordinator receipts and lifecycle',()=>{
     const prepared:PreparedDataset={dataset,destroy:vi.fn()};
     const client={register:vi.fn(),claim:vi.fn().mockResolvedValueOnce([one]).mockResolvedValue([]),dataset:vi.fn().mockResolvedValue(dataset),submit:vi.fn().mockRejectedValue(new WorkerFailure('workload-validation','rejected'))} as unknown as CoordinatorClient;
     const backend:ComputeBackend={name:'WebGPU',prepare:vi.fn().mockResolvedValue(prepared),compute:vi.fn().mockResolvedValue({powers:new Float32Array([1]),durationSeconds:.1}),destroy:vi.fn()};
-    let runtime!:Runtime;runtime=new Runtime(client,'n',backend,snapshot=>{if(snapshot.failed===1)runtime.stop()});await runtime.start();expect(runtime.current.completed).toBe(0);
+    const runtime=new Runtime(client,'n',backend,snapshot=>{if(snapshot.failed===1)runtime.stop()});await runtime.start();expect(runtime.current.completed).toBe(0);
   });
   it('excludes delayed failed-result submission from a successful sibling duration',async()=>{
     let clock=0;vi.spyOn(performance,'now').mockImplementation(()=>clock);
@@ -121,10 +120,11 @@ describe('coordinator receipts and lifecycle',()=>{
     const client={register:vi.fn(),claim:vi.fn().mockResolvedValueOnce(units).mockResolvedValue([]),dataset:vi.fn().mockResolvedValue(dataset),submit:vi.fn().mockImplementation(async(result:WorkResult)=>{submitted.push(result);if(result.status==='failed')clock+=100_000;return{accepted:true,message:'accepted'}})} as unknown as CoordinatorClient;
     const goodPowers=cpuPowers(dataset,units[1].payload);
     const backend:ComputeBackend={name:'WebGPU',prepare:vi.fn().mockResolvedValue(prepared),compute:vi.fn().mockImplementation(async()=>{clock=40;return{powers:new Float32Array([999,0,...goodPowers]),durationSeconds:.02}}),destroy:vi.fn()};
-    let runtime!:Runtime;runtime=new Runtime(client,'n',backend,snapshot=>{if(snapshot.completed===1)runtime.stop()});await runtime.start();
+    const runtime=new Runtime(client,'n',backend,snapshot=>{if(snapshot.completed===1)runtime.stop()});await runtime.start();
     const success=submitted.find(result=>result.status==='completed')!;
     expect(success.duration).toBeCloseTo(.02,10);
   });
+  it('stop is idempotent and destroys the backend only once',()=>{const backend:ComputeBackend={name:'fake',prepare:vi.fn(),compute:vi.fn(),destroy:vi.fn()};const runtime=new Runtime({} as CoordinatorClient,'n',backend);runtime.stop();runtime.stop();expect(runtime.current.state).toBe('STOPPED');expect(backend.destroy).toHaveBeenCalledOnce()});
   it('stop cancels no-work backoff and releases the backend',async()=>{const client={register:vi.fn(),claim:vi.fn().mockResolvedValue([])} as unknown as CoordinatorClient;const backend:ComputeBackend={name:'fake',prepare:vi.fn(),compute:vi.fn(),destroy:vi.fn()};const runtime=new Runtime(client,'n',backend);const running=runtime.start();await vi.waitFor(()=>expect(client.claim).toHaveBeenCalled());runtime.stop();await running;expect(runtime.current.state).toBe('STOPPED');expect(backend.destroy).toHaveBeenCalledOnce()});
   it('device loss cancels work and enters ERROR',()=>{const backend:ComputeBackend={name:'fake',prepare:vi.fn(),compute:vi.fn(),destroy:vi.fn()};const runtime=new Runtime({} as CoordinatorClient,'n',backend);runtime.deviceLost();expect(runtime.current.state).toBe('ERROR')});
 });
