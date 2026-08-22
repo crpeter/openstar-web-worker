@@ -56,7 +56,7 @@ describe('local-double validator',()=>{
   const payload={frequencyStartIndex:10,startFrequency:.5,frequencyStep:.25,frequencyCount:5};
   const reference=cpuPowers(dataset,payload);
   const winner=reduceBest(reference,payload);
-  it('passes the correct winning bin and checks its neighbors',()=>{const validation=validateBest(dataset,payload,winner);expect(validation.validatorID).toBe(VALIDATOR_ID);expect(validation.validatedFrequencyIndices).toContain(winner.bestFrequencyIndex);expect(validation.validatedFrequencyIndices.length).toBeGreaterThan(1)});
+  it('passes the correct winning bin, checks neighbors, and uses the server validation timing contract',()=>{const validation=validateBest(dataset,payload,winner);expect(validation.validatorID).toBe(VALIDATOR_ID);expect(validation.validatedFrequencyIndices).toContain(winner.bestFrequencyIndex);expect(validation.validatedFrequencyIndices.length).toBeGreaterThan(1);expect(validation.durationSeconds).toBeGreaterThanOrEqual(0);expect(Number.isFinite(validation.durationSeconds)).toBe(true)});
   it('uses the exact current Apple tolerances',()=>{expect(POWER_ABSOLUTE_TOLERANCE).toBe(5e-5);expect(POWER_RELATIVE_TOLERANCE).toBe(.01);expect(LOCAL_MAXIMUM_RELATIVE_TOLERANCE).toBe(.01)});
   it('builds CPU frequencies by promoting Float32 inputs before Double arithmetic',()=>{const tricky={...payload,startFrequency:.1,frequencyStep:1e-7};expect(validatorFrequency(tricky,2)).toBe(Number(Math.fround(.1))+2*Number(Math.fround(1e-7)));expect(validatorFrequency(tricky,2)).not.toBe(gpuFrequency(tricky,2))});
   it('rejects corrupted winning power',()=>expect(()=>validateBest(dataset,payload,{...winner,bestPower:winner.bestPower+POWER_ABSOLUTE_TOLERANCE*100})).toThrow(/failed/));
@@ -87,6 +87,7 @@ describe('fused batching and prepared cache',()=>{
     await runtime.start();
     expect(client.dataset).toHaveBeenCalledOnce();expect(backend.prepare).toHaveBeenCalledOnce();expect(backend.compute).toHaveBeenCalledOnce();expect(vi.mocked(backend.compute).mock.calls[0][1].children).toHaveLength(2);
     const submitted=vi.mocked(client.submit).mock.calls.map(call=>call[0]);
+    expect(Number.isFinite((submitted[0].payload.validation as {durationSeconds:number}).durationSeconds)).toBe(true);
     expect(submitted[0].duration).toBeGreaterThan(0);expect(submitted[0].duration).toBeCloseTo(submitted[1].duration,5);
     expect(Number(submitted[0].payload.webgpuDurationSeconds)+Number(submitted[1].payload.webgpuDurationSeconds)).toBeCloseTo(.1,10);
     expect(submitted[0].payload.webgpuFusedDispatchDurationSeconds).toBe(.1);expect(submitted[1].payload.webgpuFusedDispatchDurationSeconds).toBe(.1);

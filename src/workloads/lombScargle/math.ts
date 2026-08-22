@@ -66,7 +66,7 @@ export function reduceBest(powers:ArrayLike<number>,payload:WorkPayload):BestRes
 export interface ValidationPayload {
   validatorID:string;passed:true;gpuWinningLocalIndex:number;gpuWinningFrequencyIndex:number;
   cpuBestLocalIndex:number;cpuPowerAtBackendWinner:number;absolutePowerError:number;
-  allowedPowerError:number;validatedFrequencyIndices:number[];validationDurationSeconds:number;
+  allowedPowerError:number;validatedFrequencyIndices:number[];durationSeconds:number;
 }
 
 export function validateBest(dataset:Dataset,payload:WorkPayload,best:BestResult):ValidationPayload {
@@ -89,6 +89,6 @@ export function validateBest(dataset:Dataset,payload:WorkPayload,best:BestResult
     gpuWinningFrequencyIndex:best.bestFrequencyIndex,cpuBestLocalIndex,
     cpuPowerAtBackendWinner,absolutePowerError,allowedPowerError,
     validatedFrequencyIndices:[...localPowers.keys()].map(index=>payload.frequencyStartIndex+index),
-    validationDurationSeconds:(performance.now()-validationStart)/1000,
+    durationSeconds:(performance.now()-validationStart)/1000,
   };
 }
