@@ -1,0 +1,3 @@
+import type { WorkUnit } from './types';
+export function contiguousBatches(units:WorkUnit[]):WorkUnit[][]{const out:WorkUnit[][]=[];for(const unit of units){const batch=out.at(-1),prev=batch?.at(-1);const compatible=prev&&prev.projectID===unit.projectID&&prev.datasetID===unit.datasetID&&prev.workloadID===unit.workloadID&&prev.payload.frequencyStep===unit.payload.frequencyStep&&Math.abs(prev.payload.startFrequency+prev.payload.frequencyStep*prev.payload.frequencyCount-unit.payload.startFrequency)<1e-6;if(compatible)batch!.push(unit);else out.push([unit])}return out}
+export function adaptBatchSize(current:number,durationSeconds:number,max=8){return durationSeconds>.75?Math.max(1,Math.floor(current/2)):durationSeconds<.2?Math.min(max,current+1):current}
