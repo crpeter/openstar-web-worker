@@ -1,3 +1,34 @@
-import type { WorkUnit } from './types';
-export function contiguousBatches(units:WorkUnit[]):WorkUnit[][]{const out:WorkUnit[][]=[];for(const unit of units){const batch=out.at(-1),prev=batch?.at(-1);const compatible=prev&&prev.projectID===unit.projectID&&prev.datasetID===unit.datasetID&&prev.workloadID===unit.workloadID&&prev.payload.frequencyStep===unit.payload.frequencyStep&&Math.abs(prev.payload.startFrequency+prev.payload.frequencyStep*prev.payload.frequencyCount-unit.payload.startFrequency)<1e-6;if(compatible)batch!.push(unit);else out.push([unit])}return out}
+import type { WorkPayload, WorkUnit } from './types';
+
+export function areContiguous(previous:WorkUnit, next:WorkUnit):boolean {
+  const expectedIndex = previous.payload.frequencyStartIndex + previous.payload.frequencyCount;
+  const expectedFrequency = Math.fround(
+    Math.fround(previous.payload.startFrequency) +
+    Math.fround(previous.payload.frequencyCount) * Math.fround(previous.payload.frequencyStep),
+  );
+  return previous.projectID === next.projectID &&
+    previous.datasetID === next.datasetID &&
+    previous.workloadID === next.workloadID &&
+    previous.payload.frequencyStep === next.payload.frequencyStep &&
+    expectedIndex === next.payload.frequencyStartIndex &&
+    expectedFrequency === Math.fround(next.payload.startFrequency);
+}
+
+export function contiguousBatches(units:WorkUnit[], maxFrequencies=65_536):WorkUnit[][] {
+  const batches:WorkUnit[][] = [];
+  for (const unit of units) {
+    const batch = batches.at(-1);
+    const count = batch?.reduce((sum, item) => sum + item.payload.frequencyCount, 0) ?? 0;
+    if (batch && count + unit.payload.frequencyCount <= maxFrequencies && areContiguous(batch.at(-1)!, unit)) batch.push(unit);
+    else batches.push([unit]);
+  }
+  return batches;
+}
+
+export function fusedPayload(batch:WorkUnit[]):WorkPayload {
+  if (!batch.length || batch.some((unit, index) => index > 0 && !areContiguous(batch[index - 1], unit))) {
+    throw new Error('Cannot fuse a noncontiguous batch');
+  }
+  return {...batch[0].payload, frequencyCount:batch.reduce((sum, unit) => sum + unit.payload.frequencyCount, 0)};
+}
 export function adaptBatchSize(current:number,durationSeconds:number,max=8){return durationSeconds>.75?Math.max(1,Math.floor(current/2)):durationSeconds<.2?Math.min(max,current+1):current}

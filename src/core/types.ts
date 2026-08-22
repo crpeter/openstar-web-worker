@@ -7,4 +7,10 @@ export interface WorkUnit {id:string;projectID:string;workloadID:string;datasetI
 export interface Dataset {coordinates:Float32Array;values:Float32Array}
 export interface WorkResult {workUnitID:string;nodeID:string;status:'completed'|'failed';duration:number;payload:Record<string,unknown>;errorMessage?:string;failureKind?:FailureKind}
 export interface GpuResult {powers:Float32Array;durationSeconds:number}
-export interface ComputeBackend {name:string; compute(dataset:Dataset,payload:WorkPayload,signal:AbortSignal):Promise<GpuResult>; destroy():void}
+export interface PreparedDataset {dataset:Dataset; destroy():void}
+export interface ComputeBackend {
+  name:string;
+  prepare(dataset:Dataset):Promise<PreparedDataset>;
+  compute(dataset:PreparedDataset,payload:WorkPayload,signal:AbortSignal):Promise<GpuResult>;
+  destroy():void;
+}

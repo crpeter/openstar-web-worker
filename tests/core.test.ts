@@ -1,11 +1,97 @@
-import {describe,expect,it,vi,beforeEach} from 'vitest';
-import {persistentNodeID,type KeyValueStore} from '../src/core/identity';import {browserCapabilities,CoordinatorClient} from '../src/coordinator/client';import {decodeDataset,decodeWorkUnit,resultJSON} from '../src/coordinator/protocol';import {WorkerFailure,classifyError} from '../src/core/errors';import {LOMB_SCARGLE,type ComputeBackend,type Dataset,type WorkUnit} from '../src/core/types';import {adaptBatchSize,contiguousBatches} from '../src/core/batching';import {BoundedCache} from '../src/core/cache';import {cpuPowers,frequencyGrid,lombScarglePower,reduceBest,validateBest} from '../src/workloads/lombScargle/math';import {Runtime} from '../src/worker/runtime';
-beforeEach(()=>{vi.stubGlobal('navigator',{hardwareConcurrency:4,deviceMemory:8});vi.stubGlobal('crypto',{randomUUID:()=> '00000000-0000-4000-8000-000000000001'})});
-describe('identity and capabilities',()=>{it('persists a random UUID',async()=>{const data=new Map<string,string>();const store:KeyValueStore={get:async k=>data.get(k),set:async(k,v)=>{data.set(k,v)}};expect(await persistentNodeID(store)).toBe(await persistentNodeID(store));expect(data.size).toBe(1)});it('reports privacy-safe generic WebGPU capabilities',()=>expect(browserCapabilities()).toEqual({platform:'web',hardwareIdentifier:'webgpu',gpuName:'WebGPU',processorCount:4,memoryGB:8,computeBackends:['webgpu'],workloads:[LOMB_SCARGLE]}))});
-const raw={id:'w',projectID:'p',workloadID:LOMB_SCARGLE,datasetID:'d',payload:{frequencyStartIndex:2,startFrequency:.1,frequencyStep:.01,frequencyCount:3}};
-describe('protocol',()=>{it('decodes current and legacy work IDs',()=>{expect(decodeWorkUnit(raw).id).toBe('w');expect(decodeWorkUnit({...raw,workloadID:'openstar.tess-period-search.v1'}).workloadID).toContain('tess')});it('rejects invalid and unsupported work',()=>{expect(()=>decodeWorkUnit({...raw,payload:{}})).toThrow(WorkerFailure);try{decodeWorkUnit({...raw,workloadID:'other'})}catch(e){expect((e as WorkerFailure).kind).toBe('unsupported-workload')}});it.each([[{coordinates:[1,2,3],values:[4,5,6]}],[{times:[1,2,3],flux:[4,5,6]}]])('decodes generic and legacy datasets',value=>expect([...decodeDataset(value).coordinates]).toEqual([1,2,3]));it('classifies transport failures',()=>expect(classifyError(new TypeError('fetch failed'))).toBe('transport-unavailable'));it('serializes nullable generic result fields',()=>expect(resultJSON({workUnitID:'w',nodeID:'n',status:'completed',duration:1,payload:{x:2}})).toEqual({workUnitID:'w',nodeID:'n',status:'completed',duration:1,payload:{x:2},errorMessage:null,failureKind:null}))});
+import {beforeEach, describe, expect, it, vi} from 'vitest';
+import {persistentNodeID, type KeyValueStore} from '../src/core/identity';
+import {browserCapabilities, CoordinatorClient} from '../src/coordinator/client';
+import {decodeDataset, decodeWorkUnit, resultJSON} from '../src/coordinator/protocol';
+import {WorkerFailure, classifyError} from '../src/core/errors';
+import {LEGACY_LOMB_SCARGLE, LOMB_SCARGLE, type ComputeBackend, type Dataset, type PreparedDataset, type WorkPayload, type WorkUnit} from '../src/core/types';
+import {areContiguous, adaptBatchSize, contiguousBatches, fusedPayload} from '../src/core/batching';
+import {BoundedCache} from '../src/core/cache';
+import {POWER_ABSOLUTE_TOLERANCE, VALIDATOR_ID, cpuPowers, frequencyGrid, lombScarglePower, reduceBest, validateBest} from '../src/workloads/lombScargle/math';
+import {Runtime} from '../src/worker/runtime';
+
+beforeEach(()=>{
+  vi.restoreAllMocks();
+  vi.stubGlobal('navigator',{hardwareConcurrency:4,deviceMemory:8});
+  vi.stubGlobal('crypto',{randomUUID:()=> '00000000-0000-4000-8000-000000000001'});
+});
+
+const raw={id:'w',projectID:'p',workloadID:LOMB_SCARGLE,datasetID:'d',payload:{frequencyStartIndex:2,startFrequency:0.1,frequencyStep:0.01,frequencyCount:3}};
 const dataset:Dataset={coordinates:new Float32Array([0,0.25,0.5,0.75,1,1.25,1.5,1.75]),values:new Float32Array([0,1,0,-1,0,1,0,-1])};
-describe('numerics',()=>{it('constructs its grid using Float32 operations',()=>expect([...frequencyGrid(raw.payload)]).toEqual([Math.fround(.1),Math.fround(Math.fround(.1)+Math.fround(.01)),Math.fround(Math.fround(.1)+Math.fround(2)*Math.fround(.01))]));it('finds a deterministic CPU Lomb-Scargle peak',()=>{expect(lombScarglePower(dataset,1)).toBeGreaterThan(.49);expect(cpuPowers(dataset,{...raw.payload,startFrequency:.5,frequencyStep:.5,frequencyCount:3})[1]).toBeGreaterThan(.49)});it('validates matching results and rejects corruption',()=>{const p={...raw.payload,startFrequency:1,frequencyCount:1};const best=reduceBest([lombScarglePower(dataset,1)],p);expect(validateBest(dataset,p,best)).toBe(true);expect(()=>validateBest(dataset,p,{...best,bestPower:999})).toThrow(/validation/)})});
-const unit=(start:number,d='d'):WorkUnit=>({...decodeWorkUnit(raw),id:String(start),datasetID:d,payload:{...raw.payload,startFrequency:start,frequencyCount:2}});
-describe('batch and cache',()=>{it('groups only contiguous compatible units',()=>{expect(contiguousBatches([unit(.1),unit(.12),unit(.14,'x')]).map(x=>x.length)).toEqual([2,1]);expect(contiguousBatches([unit(.1),unit(.13)]).map(x=>x.length)).toEqual([1,1])});it('adapts conservatively',()=>{expect(adaptBatchSize(2,.1)).toBe(3);expect(adaptBatchSize(4,1)).toBe(2);expect(adaptBatchSize(3,.4)).toBe(3)});it('reuses and evicts least recently used entries',()=>{const c=new BoundedCache<number>(2);c.set('a',1);c.set('b',2);expect(c.get('a')).toBe(1);c.set('c',3);expect(c.get('b')).toBeUndefined();expect(c.size).toBe(2)})});
-describe('runtime edges',()=>{it('stop cancels a no-work backoff immediately',async()=>{const client={register:vi.fn(),claim:vi.fn().mockResolvedValue([])} as unknown as CoordinatorClient;const gpu:ComputeBackend={name:'fake',compute:vi.fn(),destroy:vi.fn()};const r=new Runtime(client,'n',gpu);const running=r.start();await vi.waitFor(()=>expect(client.claim).toHaveBeenCalled());r.stop();await running;expect(r.current.state).toBe('STOPPED');expect(gpu.destroy).toHaveBeenCalled()});it('device loss enters ERROR',()=>{const gpu:ComputeBackend={name:'fake',compute:vi.fn(),destroy:vi.fn()};const r=new Runtime({} as CoordinatorClient,'n',gpu);r.deviceLost();expect(r.current.state).toBe('ERROR')});it('accepts duplicate/late submit responses',async()=>{vi.stubGlobal('fetch',vi.fn().mockResolvedValue({status:409,ok:false}));await expect(new CoordinatorClient().submit({workUnitID:'w',nodeID:'n',status:'completed',duration:1,payload:{}})).resolves.toEqual({late:true})})});
+
+describe('identity and current capabilities',()=>{
+  it('persists one random UUID',async()=>{const values=new Map<string,string>();const store:KeyValueStore={get:async key=>values.get(key),set:async(key,value)=>{values.set(key,value)}};expect(await persistentNodeID(store)).toBe(await persistentNodeID(store));expect(values.size).toBe(1)});
+  it('advertises both aliases with WebGPU and the local-double validator',()=>{
+    const capabilities=browserCapabilities();
+    expect(capabilities.computeBackends).toEqual(['webgpu']);
+    expect(capabilities.workloads).toEqual([
+      {workloadID:LOMB_SCARGLE,executionBackends:['webgpu'],validatorID:VALIDATOR_ID},
+      {workloadID:LEGACY_LOMB_SCARGLE,executionBackends:['webgpu'],validatorID:VALIDATOR_ID},
+    ]);
+  });
+});
+
+describe('protocol',()=>{
+  it.each([LOMB_SCARGLE,LEGACY_LOMB_SCARGLE])('routes %s through Lomb-Scargle decoding',workloadID=>expect(decodeWorkUnit({...raw,workloadID}).workloadID).toBe(workloadID));
+  it('classifies invalid and unsupported work',()=>{expect(()=>decodeWorkUnit({...raw,payload:{}})).toThrow(WorkerFailure);try{decodeWorkUnit({...raw,workloadID:'other'})}catch(error){expect((error as WorkerFailure).kind).toBe('unsupported-workload')}});
+  it.each([[{coordinates:[1,2,3],values:[4,5,6]}],[{times:[1,2,3],flux:[4,5,6]}]])('decodes generic and legacy datasets',value=>expect([...decodeDataset(value).coordinates]).toEqual([1,2,3]));
+  it('classifies fetch failures as transport unavailable',()=>expect(classifyError(new TypeError('fetch failed'))).toBe('transport-unavailable'));
+  it('serializes the generic result envelope',()=>expect(resultJSON({workUnitID:'w',nodeID:'n',status:'completed',duration:1,payload:{bestPower:2}})).toEqual({workUnitID:'w',nodeID:'n',status:'completed',duration:1,payload:{bestPower:2},errorMessage:null,failureKind:null}));
+});
+
+describe('current Apple numerical semantics',()=>{
+  it('constructs every frequency with Float32 operations',()=>expect([...frequencyGrid(raw.payload)]).toEqual([Math.fround(.1),Math.fround(Math.fround(.1)+Math.fround(.01)),Math.fround(Math.fround(.1)+Math.fround(2)*Math.fround(.01))]));
+  it('uses raw values and total value squared without centering, variance, or 0.5',()=>{
+    const power=lombScarglePower(dataset,1);
+    expect(power).toBeCloseTo(1,12);
+    const shifted={...dataset,values:Float32Array.from(dataset.values,value=>value+3)};
+    expect(lombScarglePower(shifted,1)).not.toBeCloseTo(power,3);
+  });
+  it('matches a deterministic Apple-formula fixture',()=>{
+    const fixture={coordinates:new Float32Array([0.1,0.4,0.9,1.6]),values:new Float32Array([2,-1,0.5,3])};
+    expect(lombScarglePower(fixture,0.375)).toBeCloseTo(0.12610035230616778,12);
+  });
+});
+
+describe('local-double validator',()=>{
+  const payload={frequencyStartIndex:10,startFrequency:.5,frequencyStep:.25,frequencyCount:5};
+  const reference=cpuPowers(dataset,payload);
+  const winner=reduceBest(reference,payload);
+  it('passes the correct winning bin and checks its neighbors',()=>{const validation=validateBest(dataset,payload,winner);expect(validation.validatorID).toBe(VALIDATOR_ID);expect(validation.validatedFrequencyIndices).toContain(winner.bestFrequencyIndex);expect(validation.validatedFrequencyIndices.length).toBeGreaterThan(1)});
+  it('rejects corrupted winning power',()=>expect(()=>validateBest(dataset,payload,{...winner,bestPower:winner.bestPower+POWER_ABSOLUTE_TOLERANCE*100})).toThrow(/failed/));
+  it('rejects a wrong winner despite its internally correct power',()=>{const trueLocal=winner.bestFrequencyIndex-payload.frequencyStartIndex;const wrongLocal=trueLocal===0?1:trueLocal-1;const wrong={bestFrequency:frequencyGrid(payload)[wrongLocal],bestFrequencyIndex:payload.frequencyStartIndex+wrongLocal,bestPower:reference[wrongLocal]};expect(()=>validateBest(dataset,payload,wrong)).toThrow(/local maximum/)});
+});
+
+const nextStart=Math.fround(Math.fround(.1)+Math.fround(2)*Math.fround(.01));
+const unit=(id:string,index:number,start:number,datasetID='d'):WorkUnit=>({...decodeWorkUnit(raw),id,datasetID,payload:{...raw.payload,frequencyStartIndex:index,startFrequency:start,frequencyCount:2}});
+
+describe('fused batching and prepared cache',()=>{
+  it('requires frequencyStartIndex and Float32 frequency continuity',()=>{const first=unit('a',2,.1),next=unit('b',4,nextStart);expect(areContiguous(first,next)).toBe(true);expect(areContiguous(first,{...next,payload:{...next.payload,frequencyStartIndex:5}})).toBe(false)});
+  it('fuses compatible ranges into one payload but leaves noncontiguous work separate',()=>{const contiguous=[unit('a',2,.1),unit('b',4,nextStart)];expect(contiguousBatches(contiguous).map(batch=>batch.length)).toEqual([2]);expect(fusedPayload(contiguous).frequencyCount).toBe(4);expect(contiguousBatches([contiguous[0],unit('c',5,nextStart)]).map(batch=>batch.length)).toEqual([1,1])});
+  it('destroys replaced, evicted, and cleared GPU resources',()=>{const cache=new BoundedCache<{destroy():void}>(2),a={destroy:vi.fn()},b={destroy:vi.fn()},c={destroy:vi.fn()};cache.set('a',a);cache.set('b',b);cache.get('a');cache.set('c',c);expect(b.destroy).toHaveBeenCalledOnce();cache.clear();expect(a.destroy).toHaveBeenCalledOnce();expect(c.destroy).toHaveBeenCalledOnce()});
+  it('reuses one prepared upload and performs one dispatch for a contiguous batch',async()=>{
+    const units=[unit('a',2,.1),unit('b',4,nextStart)];
+    const prepared:PreparedDataset={dataset,destroy:vi.fn()};
+    const client={register:vi.fn(),claim:vi.fn().mockResolvedValueOnce(units).mockResolvedValue([]),dataset:vi.fn().mockResolvedValue(dataset),submit:vi.fn().mockResolvedValue({accepted:true,message:'accepted'})} as unknown as CoordinatorClient;
+    const backend:ComputeBackend={name:'WebGPU',prepare:vi.fn().mockResolvedValue(prepared),compute:vi.fn().mockImplementation(async(_prepared:PreparedDataset,payload:WorkPayload)=>({powers:Float32Array.from(cpuPowers(dataset,payload)),durationSeconds:.1})),destroy:vi.fn()};
+    let runtime!:Runtime;
+    runtime=new Runtime(client,'n',backend,snapshot=>{if(snapshot.completed===2)runtime.stop()});
+    await runtime.start();
+    expect(client.dataset).toHaveBeenCalledOnce();expect(backend.prepare).toHaveBeenCalledOnce();expect(backend.compute).toHaveBeenCalledOnce();expect(vi.mocked(backend.compute).mock.calls[0][1].frequencyCount).toBe(4);
+  });
+  it('adapts batch size conservatively',()=>{expect(adaptBatchSize(2,.1)).toBe(3);expect(adaptBatchSize(4,1)).toBe(2);expect(adaptBatchSize(3,.4)).toBe(3)});
+});
+
+describe('coordinator receipts and lifecycle',()=>{
+  const response=(status:number,body:unknown)=>({status,ok:status>=200&&status<300,json:vi.fn().mockResolvedValue(body)}) as unknown as Response;
+  it.each([{accepted:true,message:'accepted'},{accepted:true,message:'identical result already accepted'}])('accepts a positive receipt: $message',async receipt=>{vi.stubGlobal('fetch',vi.fn().mockResolvedValue(response(200,receipt)));await expect(new CoordinatorClient().submit({workUnitID:'w',nodeID:'n',status:'completed',duration:1,payload:{}})).resolves.toEqual(receipt)});
+  it('rejects HTTP 409 instead of treating it as completed',async()=>{vi.stubGlobal('fetch',vi.fn().mockResolvedValue(response(409,{accepted:false,message:'different result already accepted'})));await expect(new CoordinatorClient().submit({workUnitID:'w',nodeID:'n',status:'completed',duration:1,payload:{}})).rejects.toThrow('different result')});
+  it('does not increment completed when a result receipt is rejected',async()=>{
+    const one={...decodeWorkUnit(raw),payload:{...raw.payload,startFrequency:1,frequencyCount:1}};
+    const prepared:PreparedDataset={dataset,destroy:vi.fn()};
+    const client={register:vi.fn(),claim:vi.fn().mockResolvedValueOnce([one]).mockResolvedValue([]),dataset:vi.fn().mockResolvedValue(dataset),submit:vi.fn().mockRejectedValue(new WorkerFailure('workload-validation','rejected'))} as unknown as CoordinatorClient;
+    const backend:ComputeBackend={name:'WebGPU',prepare:vi.fn().mockResolvedValue(prepared),compute:vi.fn().mockResolvedValue({powers:new Float32Array([1]),durationSeconds:.1}),destroy:vi.fn()};
+    let runtime!:Runtime;runtime=new Runtime(client,'n',backend,snapshot=>{if(snapshot.failed===1)runtime.stop()});await runtime.start();expect(runtime.current.completed).toBe(0);
+  });
+  it('stop cancels no-work backoff and releases the backend',async()=>{const client={register:vi.fn(),claim:vi.fn().mockResolvedValue([])} as unknown as CoordinatorClient;const backend:ComputeBackend={name:'fake',prepare:vi.fn(),compute:vi.fn(),destroy:vi.fn()};const runtime=new Runtime(client,'n',backend);const running=runtime.start();await vi.waitFor(()=>expect(client.claim).toHaveBeenCalled());runtime.stop();await running;expect(runtime.current.state).toBe('STOPPED');expect(backend.destroy).toHaveBeenCalledOnce()});
+  it('device loss cancels work and enters ERROR',()=>{const backend:ComputeBackend={name:'fake',prepare:vi.fn(),compute:vi.fn(),destroy:vi.fn()};const runtime=new Runtime({} as CoordinatorClient,'n',backend);runtime.deviceLost();expect(runtime.current.state).toBe('ERROR')});
+});
